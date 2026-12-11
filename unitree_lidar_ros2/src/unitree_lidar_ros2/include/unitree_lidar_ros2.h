@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <vector>
 
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_types.h>
@@ -37,6 +38,52 @@
 
 using std::placeholders::_1;
 using std::placeholders::_2;
+
+// Piecewise-linear table over strictly ascending knots, clamped outside them; 0 when empty
+struct CorrectionTable
+{
+    std::vector<double> knots;
+    std::vector<double> values;
+
+    bool valid() const
+    {
+        if (knots.size() != values.size())
+            return false;
+        for (size_t i = 0; i < knots.size(); ++i)
+        {
+            if (!std::isfinite(knots[i]) || !std::isfinite(values[i]) || (i > 0 && !(knots[i] > knots[i - 1])))
+                return false;
+        }
+        return true;
+    }
+
+    double value(double x) const
+    {
+        if (values.empty())
+            return 0.0;
+        if (!(x > knots.front()))
+            return values.front();
+        if (x >= knots.back())
+            return values.back();
+        const size_t i = std::upper_bound(knots.begin(), knots.end(), x) - knots.begin();
+        const double t = (x - knots[i - 1]) / (knots[i] - knots[i - 1]);
+        return values[i - 1] + t * (values[i] - values[i - 1]);
+    }
+};
+
+// Range r becomes r + range_offsets(r) + intensity_offsets(intensity); angle offsets in rad
+struct Correction
+{
+    CorrectionTable intensity_offsets;
+    CorrectionTable range_offsets;
+    double phase_angle_offset = 0.0;
+    double elevation_offset = 0.0;
+
+    double range(double r, double intensity) const
+    {
+        return r + range_offsets.value(r) + intensity_offsets.value(intensity);
+    }
+};
 
 class UnitreeLidarSDKNode : public rclcpp::Node
 {
@@ -75,8 +122,9 @@ protected:
     bool use_system_timestamp_;
     double range_min_;
     double range_max_;
-    double range_offset_;
-    double range_scale_;
+    pcl::PointCloud<PointType>::Ptr packet_points_{new pcl::PointCloud<PointType>()};
+    double packet_cloud_stamp_ = 0.0;
+    Correction correction_;
 
     std::string cloud_frame_;
     std::string cloud_topic_;
@@ -91,7 +139,8 @@ protected:
     rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter> &params);
     void onReset(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                  std::shared_ptr<std_srvs::srv::Trigger::Response> response);
-    void applyRangeCorrection(pcl::PointCloud<PointType>::Ptr cloud);
+    static bool readCorrection(const std::vector<rclcpp::Parameter> &params, Correction &correction);
+    void appendPacket(const LidarPointDataPacket &packet);
 };
 
 ///////////////////////////////////////////////////////////////////
@@ -105,8 +154,12 @@ UnitreeLidarSDKNode::UnitreeLidarSDKNode(const rclcpp::NodeOptions &options)
     declare_parameter<bool>("use_system_timestamp", true);
     declare_parameter<double>("range_min", 0);
     declare_parameter<double>("range_max", 50);
-    declare_parameter<double>("range_offset", 0.0);
-    declare_parameter<double>("range_scale", 1.0);
+    declare_parameter<std::vector<double>>("intensity_correction_intensities", std::vector<double>());
+    declare_parameter<std::vector<double>>("intensity_correction_offsets", std::vector<double>());
+    declare_parameter<std::vector<double>>("range_correction_ranges", std::vector<double>());
+    declare_parameter<std::vector<double>>("range_correction_offsets", std::vector<double>());
+    declare_parameter<double>("phase_angle_offset", 0.0);
+    declare_parameter<double>("elevation_offset", 0.0);
     declare_parameter<int>("cloud_scan_num", 18);
 
     declare_parameter<std::string>("serial_port", "/dev/ttyACM0");
@@ -142,8 +195,14 @@ UnitreeLidarSDKNode::UnitreeLidarSDKNode(const rclcpp::NodeOptions &options)
     use_system_timestamp_ = get_parameter("use_system_timestamp").as_bool();
     range_max_ = get_parameter("range_max").as_double();
     range_min_ = get_parameter("range_min").as_double();
-    range_offset_ = get_parameter("range_offset").as_double();
-    range_scale_ = get_parameter("range_scale").as_double();
+    if (!readCorrection(get_parameters({"intensity_correction_intensities", "intensity_correction_offsets",
+                                        "range_correction_ranges", "range_correction_offsets", "phase_angle_offset",
+                                        "elevation_offset"}),
+                        correction_))
+    {
+        RCLCPP_ERROR(this->get_logger(), "Invalid correction table; corrections disabled");
+        correction_ = Correction();
+    }
 
     cloud_frame_ = get_parameter("cloud_frame").as_string();
     cloud_topic_ = get_parameter("cloud_topic").as_string();
@@ -205,28 +264,41 @@ UnitreeLidarSDKNode::UnitreeLidarSDKNode(const rclcpp::NodeOptions &options)
     timer_ = this->create_wall_timer(std::chrono::milliseconds(1), std::bind(&UnitreeLidarSDKNode::timer_callback, this));
 }
 
+// Apply the correction params in params to correction; false if a table is invalid
+bool UnitreeLidarSDKNode::readCorrection(const std::vector<rclcpp::Parameter> &params, Correction &correction)
+{
+    for (const auto &param : params)
+    {
+        const std::string &name = param.get_name();
+        if (name == "intensity_correction_intensities")
+            correction.intensity_offsets.knots = param.as_double_array();
+        else if (name == "intensity_correction_offsets")
+            correction.intensity_offsets.values = param.as_double_array();
+        else if (name == "range_correction_ranges")
+            correction.range_offsets.knots = param.as_double_array();
+        else if (name == "range_correction_offsets")
+            correction.range_offsets.values = param.as_double_array();
+        else if (name == "phase_angle_offset")
+            correction.phase_angle_offset = param.as_double();
+        else if (name == "elevation_offset")
+            correction.elevation_offset = param.as_double();
+        else
+            return false;
+    }
+    return correction.intensity_offsets.valid() && correction.range_offsets.valid();
+}
+
+// Only the corrections change at runtime; the rest is read at startup
 rcl_interfaces::msg::SetParametersResult UnitreeLidarSDKNode::onSetParameters(
     const std::vector<rclcpp::Parameter> &params)
 {
     rcl_interfaces::msg::SetParametersResult result;
-    result.successful = true;
-    // Everything else is read once at startup
-    for (const auto &param : params)
-    {
-        if (param.get_name() != "range_offset" && param.get_name() != "range_scale")
-        {
-            result.successful = false;
-            result.reason = param.get_name() + " is read at startup only; restart the node to change it";
-            return result;
-        }
-    }
-    for (const auto &param : params)
-    {
-        if (param.get_name() == "range_offset")
-            range_offset_ = param.as_double();
-        else if (param.get_name() == "range_scale")
-            range_scale_ = param.as_double();
-    }
+    Correction correction = correction_;
+    result.successful = readCorrection(params, correction);
+    if (result.successful)
+        correction_ = correction;
+    else
+        result.reason = "only valid correction params can change at runtime";
     return result;
 }
 
@@ -238,25 +310,50 @@ void UnitreeLidarSDKNode::onReset(const std::shared_ptr<std_srvs::srv::Trigger::
     shutdown_timer_ = this->create_wall_timer(std::chrono::milliseconds(100), []() { rclcpp::shutdown(); });
 }
 
-// Map r to r * range_scale + range_offset along each ray; drop points at or behind the origin
-void UnitreeLidarSDKNode::applyRangeCorrection(pcl::PointCloud<PointType>::Ptr cloud)
+// Append a packet's points to the cloud being built, with corrected range and angles
+void UnitreeLidarSDKNode::appendPacket(const LidarPointDataPacket &packet)
 {
-    size_t n = 0;
-    for (size_t i = 0; i < cloud->points.size(); ++i)
+    const LidarPointData &d = packet.data;
+    const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const double stamp = use_system_timestamp_ ? now - d.scan_period : d.info.stamp.sec + d.info.stamp.nsec * 1e-9;
+    if (packet_points_->empty())
+        packet_cloud_stamp_ = stamp;
+
+    const double sb = std::sin(d.param.beta_angle), cb = std::cos(d.param.beta_angle);
+    const double sx = std::sin(d.param.xi_angle), cx = std::cos(d.param.xi_angle);
+    const int n = std::min(static_cast<int>(d.point_num), 300);
+    for (int j = 0; j < n; ++j)
     {
-        PointType p = cloud->points[i];
-        const double r = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
-        if (r <= 0.0 || r * range_scale_ + range_offset_ <= 0.0)
+        if (d.ranges[j] < 1)
             continue;
-        const float s = range_scale_ + range_offset_ / r;
-        p.x *= s;
-        p.y *= s;
-        p.z *= s;
-        cloud->points[n++] = p;
+
+        const double measured = d.param.range_scale * (d.ranges[j] + d.param.range_bias);
+        if (measured < d.range_min || measured > d.range_max || measured < range_min_ || measured > range_max_)
+            continue;
+
+        // Range error follows the range and the return intensity
+        const double r = correction_.range(measured, d.intensities[j]);
+        if (r <= 0.0)
+            continue;
+
+        // Beam elevation is alpha on the first half of the packet and 180 deg - alpha on the second, so a constant
+        // elevation offset adds to alpha on the first half and subtracts on the second
+        double alpha = d.angle_min + d.param.alpha_angle_bias + correction_.phase_angle_offset + j * d.angle_increment;
+        alpha += std::cos(alpha) >= 0.0 ? correction_.elevation_offset : -correction_.elevation_offset;
+        // SDK geometry: the beam reflects off the mirror at alpha, which turns about the sensor z axis at theta
+        const double theta = d.com_horizontal_angle_start + d.param.theta_angle_bias + j * d.com_horizontal_angle_step;
+        const double a = (-cb * sx + sb * cx * std::sin(alpha)) * r + d.param.b_axis_dist;
+        const double b = std::cos(alpha) * cx * r;
+
+        PointType p;
+        p.x = std::cos(theta) * a - std::sin(theta) * b;
+        p.y = std::sin(theta) * a + std::cos(theta) * b;
+        p.z = (sb * sx + cb * cx * std::sin(alpha)) * r + d.param.a_axis_dist;
+        p.intensity = d.intensities[j];
+        p.ring = j;
+        p.time = static_cast<float>(stamp - packet_cloud_stamp_ + j * d.time_increment);
+        packet_points_->push_back(p);
     }
-    cloud->points.resize(n);
-    cloud->width = n;
-    cloud->height = 1;
 }
 
 void UnitreeLidarSDKNode::timer_callback()
@@ -292,21 +389,21 @@ void UnitreeLidarSDKNode::timer_callback()
     }
     else if (result == LIDAR_POINT_DATA_PACKET_TYPE)
     {
+        appendPacket(lsdk_->getLidarPointDataPacket());
+
+        // The SDK cloud only marks where a frame ends; the published cloud is rebuilt from its packets
         PointCloudUnitree cloud;
         if (lsdk_->getPointCloud(cloud))
         {
-            transformUnitreeCloudToPCL(cloud, cloudOut);
-            if (range_offset_ != 0.0 || range_scale_ != 1.0)
-                applyRangeCorrection(cloudOut);
-
-            rclcpp::Time timestamp(
-                static_cast<int32_t>(cloud.stamp),
-                static_cast<uint32_t>((cloud.stamp - static_cast<int32_t>(cloud.stamp)) * 1e9));
+            cloudOut.swap(packet_points_);
+            packet_points_->clear();
+            cloudOut->width = cloudOut->points.size();
+            cloudOut->height = 1;
 
             sensor_msgs::msg::PointCloud2 cloud_msg;
             pcl::toROSMsg(*cloudOut, cloud_msg);
             cloud_msg.header.frame_id = cloud_frame_;
-            cloud_msg.header.stamp = timestamp;
+            cloud_msg.header.stamp = rclcpp::Time(static_cast<int64_t>(packet_cloud_stamp_ * 1e9));
 
             pub_cloud_->publish(cloud_msg);
         }
@@ -331,8 +428,8 @@ void UnitreeLidarSDKNode::timer_callback()
         for (unsigned int i = 0; i < data.point_num; ++i)
         {
             scan.ranges[i] = data.ranges[i] * data.param.range_scale;
-            if ((range_offset_ != 0.0 || range_scale_ != 1.0) && scan.ranges[i] > 0.0f)
-                scan.ranges[i] = std::max(0.0, scan.ranges[i] * range_scale_ + range_offset_);
+            if (scan.ranges[i] > 0.0f)
+                scan.ranges[i] = std::max(0.0, correction_.range(scan.ranges[i], data.intensities[i]));
             scan.intensities[i] = data.intensities[i];
         }
 
